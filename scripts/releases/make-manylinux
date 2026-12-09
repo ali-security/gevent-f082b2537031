@@ -79,6 +79,14 @@ if [ -d /gevent -a -d /opt/python ]; then
     ls -ld /cache
     ls -ld /cache/pip
     if [ -e /usr/bin/yum ]; then
+        if [ "$(uname -m)" = "aarch64" ] && grep -q '^mirrorlist=http://mirrorlist.centos.org' /etc/yum.repos.d/CentOS-Base.repo; then
+            # The CentOS 7 mirrors are retired; the AltArch packages now live
+            # only on vault.centos.org.
+            sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+                -e 's|^#baseurl=http://mirror.centos.org/altarch/$releasever/|baseurl=http://vault.centos.org/altarch/7.9.2009/|' \
+                -e 's|^#baseurl=http://mirror.centos.org/centos/7/sclo/|baseurl=http://vault.centos.org/altarch/7.9.2009/sclo/|' \
+                /etc/yum.repos.d/*.repo
+        fi
         yum -y install libffi-devel
         # Some images/archs (specificaly 2014_aarch64) don't have ccache;
         # This also seems to have vanished for manylinux_2010 x64/64 after November 30
@@ -172,5 +180,5 @@ fi
 # Travis CI and locally we want `-ti`, but github actions doesn't have a TTY, so one
 # or the other of the arguments causes this to fail with 'input device is not a TTY'
 # Pas through whether we're running on github or not to help with caching.
-docker run --rm -e GEVENT_MANYLINUX_NAME -e GEVENTSETUP_DISABLE_ARES -e GITHUB_ACTIONS -e GEVENTTEST_SKIP_ALL -e DOCKER_IMAGE -v "$(pwd):/gevent" -v "$LCACHE:/cache" -v "$HOME/.ccache:/ccache" ${DOCKER_IMAGE:-quay.io/pypa/manylinux2010_x86_64} /gevent/scripts/releases/$(basename $0)
+docker run --rm --security-opt seccomp=unconfined -e PIP_INDEX_URL -e PIP_FIND_LINKS -e GEVENT_MANYLINUX_NAME -e GEVENTSETUP_DISABLE_ARES -e GITHUB_ACTIONS -e GEVENTTEST_SKIP_ALL -e DOCKER_IMAGE -v "$(pwd):/gevent" -v "$LCACHE:/cache" -v "$HOME/.ccache:/ccache" ${DOCKER_IMAGE:-quay.io/pypa/manylinux2010_x86_64} /gevent/scripts/releases/$(basename $0)
 ls -l wheelhouse

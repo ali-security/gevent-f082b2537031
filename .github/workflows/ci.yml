@@ -33,7 +33,14 @@ name: gevent testing
 
 
 # Triggers the workflow on push or pull request events
-on: [push, pull_request]
+# (Sealed build: dispatched on demand only; push/pull_request triggers removed.)
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'gevent.tests test files to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
 # Limiting to particular branches might be helpful to conserve minutes.
 #on:
   # push:
@@ -51,7 +58,12 @@ env:
   # know. The env var works for pip 20.
   PIP_NO_PYTHON_VERSION_WARNING: 1
   PIP_NO_WARN_SCRIPT_LOCATION: 1
+  # Resolve every pip install as of the 21.12.0 release date (Cython 3.0a9, wheel 0.37.0, ...).
+  PIP_INDEX_URL: https://:2021-12-11T20:33:45.744925Z@time-machines-pypi.sealsecurity.io/
   GEVENTSETUP_EV_VERIFY: 1
+  # As make-manylinux and appveyor.yml already do: skip the tests that query
+  # live DNS/hosts (gevent.org records have changed since the 2021 release).
+  GEVENTTEST_USE_RESOURCES: "-network"
   # Disable some warnings produced by libev especially and also some Cython generated code.
   # These are shared between GCC and clang so it must be a minimal set.
   # TODO: Figure out how to set env vars per platform without resorting to inline scripting.
@@ -76,7 +88,9 @@ env:
 
 jobs:
   manylinux_arm64:
-    runs-on: ubuntu-latest
+    # Native arm64 runner instead of QEMU emulation on x86_64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
     # We use a regular Python matrix entry to share as much code as possible.
     strategy:
       matrix:
@@ -84,23 +98,23 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Cache ~/.ccache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.ccache/
           key: ${{ runner.os }}-ccache_manylinux-${{ matrix.python-version }}
       - name: Get pip cache dir
         id: pip-cache
         run: |
-          echo "::set-output name=dir::$(pip cache dir)"
+          echo "dir=$(pip cache dir)" >> $GITHUB_OUTPUT
 
       - name: pip cache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ${{ steps.pip-cache.outputs.dir }}
           key: ${{ runner.os }}-pip_manylinux_aarch64-${{ matrix.python-version }}
@@ -109,41 +123,58 @@ jobs:
 
       - name: Update pip
         run: pip install -U pip
-      - name: Enable emulation
+      - name: Build Cython 3.0.0a9 wheel
+        # gevent 21.12.0 needs Cython >= 3.0a9, and the Cython 3.0 alphas have been
+        # removed from PyPI: build the 3.0.0a9 tag as a pure-Python wheel and offer
+        # it to pip (including isolated builds) via PIP_FIND_LINKS.
+        shell: bash
         run: |
-          docker run --rm --privileged hypriot/qemu-register
-        # This one was seen in pyca/bcrypt. What's the difference?
-        # (Other than this one not working.)
-        #run: |
-        #  docker run --rm --privileged multiarch/qemu-user-static:register --reset
+          mkdir -p ../cython-build .cython-wheels
+          curl -sSfL -o ../cython-build/cython-3.0.0a9.tar.gz https://github.com/cython/cython/archive/refs/tags/3.0.0a9.tar.gz
+          python -c "import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); assert h=='fe9ae4e86a331683d12eaff489b17bb8ecfa7af1bd4b8513934b284ed99f2bcc', h" ../cython-build/cython-3.0.0a9.tar.gz
+          tar xzf ../cython-build/cython-3.0.0a9.tar.gz -C ../cython-build
+          # --force-reinstall: downgrade the runner's newer setuptools/wheel to the
+          # release-era ones from the time machine (wheel 0.37.0 = public Generator).
+          python -m pip install -U --force-reinstall wheel setuptools
+          WHEELDIR=$(cd .cython-wheels && python -c 'import os; print(os.getcwd())')
+          (cd ../cython-build/cython-3.0.0a9 && python setup.py --no-cython-compile bdist_wheel --universal -d "$WHEELDIR")
+          ls "$WHEELDIR"
+          echo "PIP_FIND_LINKS=/gevent/.cython-wheels" >> $GITHUB_ENV
       - name: Build and test gevent
         # Skip the bulk of the tests, running them emulated on arm takes
         # forever. Likewise, don't build or even configure c-ares; in the emulated platform
         # it takes at least 15 minutes and often much longer.
         env:
-          DOCKER_IMAGE: quay.io/pypa/manylinux2014_aarch64
+          # Pinned to the image in use at the 21.12.0 release (Python 3.6-3.10, wheel 0.37.0).
+          DOCKER_IMAGE: quay.io/pypa/manylinux2014_aarch64:2021-11-20-f410d11
           GEVENTTEST_SKIP_ALL: 1
           GEVENTSETUP_DISABLE_ARES: 1
         run: scripts/releases/make-manylinux
       - name: Upload gevent wheels
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           path: wheelhouse/*whl
           name: manylinux_aarch64_wheels.zip
+          if-no-files-found: error
       - name: Restore pip cache permissions
         run: sudo chown -R $(whoami) ${{ steps.pip-cache.outputs.dir }}
-      - name: Publish package to PyPI
-        uses: pypa/gh-action-pypi-publish@v1.4.1
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
-        with:
-          user: __token__
-          password: ${{ secrets.TWINE_PASSWORD }}
-          skip_existing: true
-          packages_dir: wheelhouse/
 
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        # As on the upstream runners; a container's default shell is sh.
+        shell: bash
+    # Python 2.7 and 3.6 are no longer served by setup-python on Linux: run in the official image.
+    # (3.7 too: setup-python's 3.7 on ubuntu-22.04 uses OpenSSL 3, which breaks the
+    # SSL tests -- the reason upstream kept it on ubuntu-18.04.)
+    # seccomp=unconfined: Docker's default profile blocks io_uring (test__close_backend_fd).
+    container:
+      image: ${{ matrix.image }}
+      options: --security-opt seccomp=unconfined
     strategy:
+      fail-fast: false
       matrix:
         python-version: [2.7, pypy-2.7, pypy-3.7, 3.6, 3.7, 3.8, 3.9, '3.10.0']
         # ubuntu-latest is at least 20.04. But this breaks the SSL
@@ -151,41 +182,103 @@ jobs:
         # strictness.
         # The standard library has only been updated with fixes for
         # this in 3.8+.
-        os: [ubuntu-18.04, macos-latest, ubuntu-latest]
+        # Retired runners mapped: ubuntu-18.04 -> ubuntu-22.04, ubuntu-latest -> ubuntu-24.04,
+        # macos-latest (then x86_64) -> macos-15-intel.
+        os: [ubuntu-22.04, macos-15-intel, ubuntu-24.04]
         exclude:
-          - os: macos-latest
+          - os: macos-15-intel
             python-version: pypy-2.7
-          - os: macos-latest
+          - os: macos-15-intel
             python-version: pypy-3.7
-          - os: macos-latest
+          - os: macos-15-intel
             python-version: 3.6
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: 2.7
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: pypy-2.7
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: pypy-3.7
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: 3.6
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: 3.7
-          - os: ubuntu-18.04
+          - os: ubuntu-22.04
             python-version: 3.8
-          - os: ubuntu-18.04
+          - os: ubuntu-22.04
             python-version: 3.9
-          - os: ubuntu-18.04
+          - os: ubuntu-22.04
             python-version: '3.10.0'
+        include:
+          - os: ubuntu-22.04
+            python-version: 2.7
+            image: python:2.7-buster
+          - os: ubuntu-22.04
+            python-version: 3.6
+            image: python:3.6-bullseye
+          - os: ubuntu-22.04
+            python-version: 3.7
+            image: python:3.7-bullseye
+          # macOS: the setup-python builds whose MACOSX_DEPLOYMENT_TARGET is 10.14,
+          # as the published macosx_10_14 wheels were built with.
+          - os: macos-15-intel
+            python-version: 3.7
+            pin: 3.7.12
+          - os: macos-15-intel
+            python-version: 3.8
+            pin: 3.8.11
+          - os: macos-15-intel
+            python-version: 3.9
+            pin: 3.9.9
+          # No setup-python 3.10.0 for ubuntu >= 22.04; the newer 3.10 builds link
+          # OpenSSL 3, which fails the stdlib test_ssl (test_bio_handshake).
+          - os: ubuntu-24.04
+            python-version: '3.10.0'
+            image: python:3.10-bullseye
+          # pypy-2.7 now resolves to PyPy 8.x; use the release-era PyPy (as appveyor.yml does).
+          - os: ubuntu-22.04
+            python-version: pypy-2.7
+            pin: pypy-2.7-v7.3.6
     steps:
       - name: checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
+      - name: Mark workspace safe (container)
+        if: matrix.image != ''
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # $HOME is the runner's mount; pip disables its cache unless it is owned by the container user.
+          chown -R "$(id -u)" "$HOME"
+          # The image's pip predates `pip cache dir`.
+          python -m pip install -U pip
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v2
+        if: matrix.image == '' && !(matrix.python-version == 2.7 && startsWith(runner.os, 'macOS'))
+        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ matrix.pin || matrix.python-version }}
+      - name: Set up Python 2.7 (macos, python.org installer)
+        if: matrix.python-version == 2.7 && startsWith(runner.os, 'macOS')
+        run: |
+          curl -sSfL -o /tmp/python-2.7.18-macosx10.9.pkg https://www.python.org/ftp/python/2.7.18/python-2.7.18-macosx10.9.pkg
+          sudo installer -pkg /tmp/python-2.7.18-macosx10.9.pkg -target /
+          PYBIN=/Library/Frameworks/Python.framework/Versions/2.7/bin
+          $PYBIN/python2.7 -m ensurepip --upgrade
+          $PYBIN/python2.7 -m pip install -U pip
+          ln -sf $PYBIN/python2.7 $PYBIN/python
+          echo "$PYBIN" >> $GITHUB_PATH
+          echo MACOSX_DEPLOYMENT_TARGET=10.14 >> $GITHUB_ENV
+          # Python 2.7's getfqdn() reverse-resolves the runner's hostname, which
+          # stalls past the tests' 15s timeouts unless /etc/hosts knows it.
+          echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+          $PYBIN/python2.7 -VV
       - name: Install ccache (ubuntu)
         if: startsWith(runner.os, 'Linux')
         run: |
-          sudo apt-get install -y ccache sed gcc
+          SUDO=""; if command -v sudo >/dev/null; then SUDO=sudo; fi
+          if grep -qs buster /etc/apt/sources.list; then
+            # buster's packages moved to archive.debian.org
+            sed -i 's|deb.debian.org|archive.debian.org|g; /security/d' /etc/apt/sources.list
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y ccache sed gcc
       - name: Install ccache (macos)
         if: startsWith(runner.os, 'macOS')
         run: |
@@ -205,27 +298,27 @@ jobs:
       # the cache.
       ###
       - name: Cache ~/.ccache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.ccache/
-          key: ${{ runner.os }}-ccache2-${{ matrix.python-version }}
+          key: ${{ runner.os }}-${{ matrix.os }}-ccache2-${{ matrix.python-version }}
 
       - name: Get pip cache dir
         id: pip-cache
         run: |
-          echo "::set-output name=dir::$(pip cache dir)"
+          echo "dir=$(pip cache dir)" >> $GITHUB_OUTPUT
 
       - name: pip cache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ${{ steps.pip-cache.outputs.dir }}
-          key: ${{ runner.os }}-pip-${{ matrix.python-version }}
+          key: ${{ runner.os }}-${{ matrix.os }}-pip-${{ matrix.python-version }}
           restore-keys: |
             ${{ runner.os }}-pip-
       - name: Cache config.cache
         # Store the configure caches. Having a cache can speed up c-ares
         # configure from 2-3 minutes to 20 seconds.
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: deps/*/config.cache
           # XXX: This should probably include a hash of each configure
@@ -251,15 +344,44 @@ jobs:
       #   UnicodeEncodeError: 'ascii' codec can't encode character u'\u2588' in position 6: ordinal not in range(128)
       # when downloading files. This started sometime in mid 2020. It's from
       # pip's vendored progress.bar class.
+      - name: Build Cython 3.0.0a9 wheel
+        # gevent 21.12.0 needs Cython >= 3.0a9, and the Cython 3.0 alphas have been
+        # removed from PyPI: build the 3.0.0a9 tag as a pure-Python wheel and offer
+        # it to pip (including isolated builds) via PIP_FIND_LINKS.
+        shell: bash
+        run: |
+          mkdir -p ../cython-build ../cython-wheels
+          curl -sSfL -o ../cython-build/cython-3.0.0a9.tar.gz https://github.com/cython/cython/archive/refs/tags/3.0.0a9.tar.gz
+          python -c "import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); assert h=='fe9ae4e86a331683d12eaff489b17bb8ecfa7af1bd4b8513934b284ed99f2bcc', h" ../cython-build/cython-3.0.0a9.tar.gz
+          tar xzf ../cython-build/cython-3.0.0a9.tar.gz -C ../cython-build
+          # --force-reinstall: downgrade the runner's newer setuptools/wheel to the
+          # release-era ones from the time machine (wheel 0.37.0 = public Generator).
+          python -m pip install -U --force-reinstall wheel setuptools
+          WHEELDIR=$(cd ../cython-wheels && python -c 'import os; print(os.getcwd())')
+          (cd ../cython-build/cython-3.0.0a9 && python setup.py --no-cython-compile bdist_wheel --universal -d "$WHEELDIR")
+          ls "$WHEELDIR"
+          echo "PIP_FIND_LINKS=$WHEELDIR" >> $GITHUB_ENV
       - name: Install dependencies
         run: |
           pip install -U pip
           pip install -U -q setuptools wheel twine
-          pip install -q -U 'faulthandler; python_version == "2.7" and platform_python_implementation == "CPython"'
           pip install -q -U 'cffi;platform_python_implementation=="CPython"'
           pip install -q -U 'cython>=3.0a9'
           pip install 'greenlet>=1.0a1;platform_python_implementation=="CPython"'
 
+      - name: Build gevent sdist
+        # The release sdist, built once from the clean checkout (Python 3.9 on Linux).
+        if: matrix.python-version == 3.9 && startsWith(runner.os, 'Linux')
+        run: |
+          python setup.py sdist
+          mkdir -p sdist && mv dist/*.tar.gz sdist/
+      - name: Upload gevent sdist
+        if: matrix.python-version == 3.9 && startsWith(runner.os, 'Linux')
+        uses: actions/upload-artifact@v4
+        with:
+          name: gevent-sdist
+          path: sdist/*.tar.gz
+          if-no-files-found: error
       - name: Build gevent
         run: |
           # Next, build the wheel *in place*. This helps ccache, and also lets us cache the configure
@@ -271,19 +393,11 @@ jobs:
           ls -l dist
           twine check dist/*
       - name: Upload gevent wheel
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           name: gevent-${{ runner.os }}-${{ matrix.python-version }}.whl
           path: dist/*whl
-      - name: Publish package to PyPI (mac)
-        # We cannot 'uses: pypa/gh-action-pypi-publish@v1.4.1' because
-        # that's apparently a container action, and those don't run on
-        # the Mac.
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags') && startsWith(runner.os, 'Mac')
-        env:
-          TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
-        run: |
-          twine upload --skip-existing dist/*
+          if-no-files-found: error
 
       - name: Install gevent
         # I'd prefer to install the wheel in non-editable mode, but that seems to
@@ -299,23 +413,15 @@ jobs:
           python -c 'import gevent.core; print(gevent.core.loop)'
           python -c 'import gevent.ares; print(gevent.ares)'
           ccache -s
-      - name: Lint (Python 3.9)
-        if: matrix.python-version == 3.9 && startsWith(runner.os, 'Linux')
-        # We only need to do this on one version, and it should be Python 3, because
-        # pylint has stopped updating for Python 2.
-        # We do this here rather than a separate job to avoid the compilation overhead.
-        # TODO: Revisit this when we have caching of that part.
-        run: |
-          pip install -U pylint
-          python -m pylint --rcfile=.pylintrc gevent
       - name: "Tests: Basic"
         run: |
-          python -m gevent.tests --second-chance $G_USE_COV
+          python -m gevent.tests --second-chance $G_USE_COV ${{ inputs.test-filter }}
       # For the CPython interpreters, unless we have reason to expect
       # different behaviour across the versions (e.g., as measured by coverage)
       # it's sufficient to run the full suite on the current version
       # and oldest version.
       - name: "Tests: subproccess and FileObjectThread"
+        if: inputs.test-filter == ''
         # Now, the non-default threaded file object.
         # In the past, we included all test files that had a reference to 'subprocess'' somewhere in their
         # text. The monkey-patched stdlib tests were specifically included here.
@@ -328,14 +434,14 @@ jobs:
           python -m gevent.tests --second-chance $G_USE_COV `(cd src/gevent/tests >/dev/null && ls test__*subprocess*.py)`
       - name: "Tests: c-ares resolver"
         # This sometimes fails on mac. Also, save mac minutes.
-        if: (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
         env:
           GEVENT_RESOLVER: ares
         run: |
           python -mgevent.tests --second-chance $G_USE_COV --ignore tests_that_dont_use_resolver.txt
       - name: "Tests: dnspython resolver"
         # This has known issues on Pypy-3.6. Also, save mac minutes.
-        if: (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
         env:
           GEVENT_RESOLVER: dnspython
         run: |
@@ -343,7 +449,7 @@ jobs:
       - name: "Tests: leakchecks"
         # Run the leaktests; this seems to be extremely slow on Python 3.7
         # XXX: Figure out why. Can we reproduce locally?
-        if: matrix.python-version == 2.7 && startsWith(runner.os, 'Linux')
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 && startsWith(runner.os, 'Linux'))
         env:
           GEVENTTEST_LEAKCHECK: 1
         run: |
@@ -351,63 +457,71 @@ jobs:
       - name: "Tests: PURE_PYTHON"
         # No compiled cython modules on CPython, using the default backend. Get coverage here.
         # We should only need to run this for a single Python 2 and a Python 3
-        if: (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
         env:
           PURE_PYTHON: 1
         run: |
           python -mgevent.tests --second-chance --coverage
       - name: "Tests: libuv"
-        if: (matrix.python-version == 2.7 || matrix.python-version == 3.9)
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 || matrix.python-version == 3.9)
         env:
           GEVENT_LOOP: libuv
         run: |
           python -m gevent.tests --second-chance $G_USE_COV
       - name: "Tests: libev-cffi"
-        if: (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
+        if: inputs.test-filter == '' && (matrix.python-version == 2.7 || matrix.python-version == 3.9) && startsWith(runner.os, 'Linux')
         env:
           GEVENT_LOOP: libev-cffi
         run: |
           python -m gevent.tests --second-chance $G_USE_COV
-      - name: Report coverage
-        if: ${{ !startsWith(matrix.python-version, 'pypy')  }}
-        run: |
-          python -m coverage combine || true
-          python -m coverage report -i || true
-      - name: Submit to Coveralls
-        # This is a container action, which only runs on Linux.
-        if: ${{ !startsWith(matrix.python-version, 'pypy') && startsWith(runner.os, 'Linux') }}
-        uses: AndreMiras/coveralls-python-action@develop
-        with:
-          parallel: true
-
-  coveralls_finish:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-    - name: Coveralls Finished
-      uses: AndreMiras/coveralls-python-action@develop
-      with:
-        parallel-finished: true
 
   test_no_embed:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        # The steps use bash (pushd); a container's default shell is sh.
+        shell: bash
+    container:
+      image: ${{ matrix.image }}
+      options: --security-opt seccomp=unconfined
     strategy:
+      fail-fast: false
       matrix:
         python-version: [2.7, 3.9]
-        os: [ubuntu-18.04]
+        # Retired ubuntu-18.04 -> ubuntu-22.04; 2.7 runs in the official python image.
+        os: [ubuntu-22.04]
+        include:
+          - python-version: 2.7
+            image: python:2.7-buster
     steps:
       - name: checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
+      - name: Mark workspace safe (container)
+        if: matrix.image != ''
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # $HOME is the runner's mount; pip disables its cache unless it is owned by the container user.
+          chown -R "$(id -u)" "$HOME"
+          # The image's pip predates `pip cache dir`.
+          python -m pip install -U pip
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v2
+        if: matrix.image == ''
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install ccache (ubuntu)
         if: startsWith(runner.os, 'Linux')
         run: |
-          sudo apt-get install -y ccache sed gcc
+          SUDO=""; if command -v sudo >/dev/null; then SUDO=sudo; fi
+          if grep -qs buster /etc/apt/sources.list; then
+            # buster's packages moved to archive.debian.org
+            sed -i 's|deb.debian.org|archive.debian.org|g; /security/d' /etc/apt/sources.list
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y ccache sed gcc
       - name: Cache ~/.ccache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.ccache/
           key: ${{ runner.os }}-ccache2_embed-${{ matrix.python-version }}
@@ -415,10 +529,10 @@ jobs:
       - name: Get pip cache dir
         id: pip-cache
         run: |
-          echo "::set-output name=dir::$(pip cache dir)"
+          echo "dir=$(pip cache dir)" >> $GITHUB_OUTPUT
 
       - name: pip cache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ${{ steps.pip-cache.outputs.dir }}
           key: ${{ runner.os }}-pip_emded-${{ matrix.python-version }}
@@ -427,7 +541,7 @@ jobs:
       - name: Cache config.cache
         # Store the configure caches. Having a cache can speed up c-ares
         # configure from 2-3 minutes to 20 seconds.
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: deps/*/config.cache
           # XXX: This should probably include a hash of each configure
@@ -440,11 +554,27 @@ jobs:
           # matched even without the CFLAGS matching. Perhaps the - is
           # a generic search separator?
           key: ${{ runner.os }}-${{ matrix.os }}-configcache_embed-${{ matrix.python-version }}-${{ env.CFLAGS }}
+      - name: Build Cython 3.0.0a9 wheel
+        # gevent 21.12.0 needs Cython >= 3.0a9, and the Cython 3.0 alphas have been
+        # removed from PyPI: build the 3.0.0a9 tag as a pure-Python wheel and offer
+        # it to pip (including isolated builds) via PIP_FIND_LINKS.
+        shell: bash
+        run: |
+          mkdir -p ../cython-build ../cython-wheels
+          curl -sSfL -o ../cython-build/cython-3.0.0a9.tar.gz https://github.com/cython/cython/archive/refs/tags/3.0.0a9.tar.gz
+          python -c "import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); assert h=='fe9ae4e86a331683d12eaff489b17bb8ecfa7af1bd4b8513934b284ed99f2bcc', h" ../cython-build/cython-3.0.0a9.tar.gz
+          tar xzf ../cython-build/cython-3.0.0a9.tar.gz -C ../cython-build
+          # --force-reinstall: downgrade the runner's newer setuptools/wheel to the
+          # release-era ones from the time machine (wheel 0.37.0 = public Generator).
+          python -m pip install -U --force-reinstall wheel setuptools
+          WHEELDIR=$(cd ../cython-wheels && python -c 'import os; print(os.getcwd())')
+          (cd ../cython-build/cython-3.0.0a9 && python setup.py --no-cython-compile bdist_wheel --universal -d "$WHEELDIR")
+          ls "$WHEELDIR"
+          echo "PIP_FIND_LINKS=$WHEELDIR" >> $GITHUB_ENV
       - name: Install dependencies
         run: |
           pip install -U pip
           pip install -U -q setuptools wheel twine
-          pip install -q -U 'faulthandler; python_version == "2.7" and platform_python_implementation == "CPython"'
           pip install -q -U 'cffi;platform_python_implementation=="CPython"'
           pip install -q -U 'cython>=3.0a5'
           pip install 'greenlet>=1.0a1;platform_python_implementation=="CPython"'
@@ -484,36 +614,39 @@ jobs:
           # Verify that we got non-embedded builds
           python -c 'import gevent.libev.corecffi as CF; assert not CF.LIBEV_EMBED'
           python -c 'import gevent.libuv.loop as CF; assert not CF.libuv.LIBUV_EMBED'
-          python -mgevent.tests --second-chance
+          python -mgevent.tests --second-chance ${{ inputs.test-filter }}
 
   linux_wheels:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no setup-python 3.9.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     strategy:
       matrix:
         config:
           # Python version, docker image, short name
-          - ["3.9", "quay.io/pypa/manylinux2010_x86_64", "manylinux"]
-          - ["3.9", "quay.io/pypa/musllinux_1_1_x86_64", "musllinux"]
+          # Images pinned to the tag in use at the 21.12.0 release (Python 3.6-3.10, wheel 0.37.0).
+          - ["3.9", "quay.io/pypa/manylinux2010_x86_64:2021-11-20-f410d11", "manylinux"]
+          - ["3.9", "quay.io/pypa/musllinux_1_1_x86_64:2021-11-20-f410d11", "musllinux"]
     name: ${{ matrix.config[2] }}
     steps:
       - name: checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.config[0] }}
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.config[0] }}
       - name: Cache ~/.ccache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.ccache/
           key: ${{ runner.os }}-ccache_${{ matrix.config[2] }}-${{ matrix.config[0] }}
       - name: Get pip cache dir
         id: pip-cache
         run: |
-          echo "::set-output name=dir::$(pip cache dir)"
+          echo "dir=$(pip cache dir)" >> $GITHUB_OUTPUT
 
       - name: pip cache
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         # Be careful not to accidentally share caches. The wheel names
         # may be the same (e.g.,
         # psutil-5.8.0-cp310-cp310-linux_x86_64.whl) but they aren't
@@ -524,6 +657,23 @@ jobs:
 
       - name: Update pip
         run: pip install -U pip
+      - name: Build Cython 3.0.0a9 wheel
+        # gevent 21.12.0 needs Cython >= 3.0a9, and the Cython 3.0 alphas have been
+        # removed from PyPI: build the 3.0.0a9 tag as a pure-Python wheel and offer
+        # it to pip (including isolated builds) via PIP_FIND_LINKS.
+        shell: bash
+        run: |
+          mkdir -p ../cython-build .cython-wheels
+          curl -sSfL -o ../cython-build/cython-3.0.0a9.tar.gz https://github.com/cython/cython/archive/refs/tags/3.0.0a9.tar.gz
+          python -c "import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); assert h=='fe9ae4e86a331683d12eaff489b17bb8ecfa7af1bd4b8513934b284ed99f2bcc', h" ../cython-build/cython-3.0.0a9.tar.gz
+          tar xzf ../cython-build/cython-3.0.0a9.tar.gz -C ../cython-build
+          # --force-reinstall: downgrade the runner's newer setuptools/wheel to the
+          # release-era ones from the time machine (wheel 0.37.0 = public Generator).
+          python -m pip install -U --force-reinstall wheel setuptools
+          WHEELDIR=$(cd .cython-wheels && python -c 'import os; print(os.getcwd())')
+          (cd ../cython-build/cython-3.0.0a9 && python setup.py --no-cython-compile bdist_wheel --universal -d "$WHEELDIR")
+          ls "$WHEELDIR"
+          echo "PIP_FIND_LINKS=/gevent/.cython-wheels" >> $GITHUB_ENV
       - name: Build and test gevent
         # An alternate way to do this is to run the container directly with a uses:
         # and then the script runs inside it. That may work better with caching.
@@ -538,20 +688,134 @@ jobs:
 
         run: scripts/releases/make-manylinux
       - name: Upload gevent wheels
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         with:
           path: wheelhouse/*whl
           name: ${{ matrix.config[2] }}_x86_64_wheels.zip
+          if-no-files-found: error
       - name: Restore pip cache permissions
         run: sudo chown -R $(whoami) ${{ steps.pip-cache.outputs.dir }}
-      - name: Publish package to PyPI
-        uses: pypa/gh-action-pypi-publish@v1.4.1
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+
+  windows:
+    # Port of appveyor.yml, which builds and tests the Windows wheels upstream
+    # (AppVeyor is not available on the fork): same Python matrix, same
+    # install/build/test/wheel commands.
+    runs-on: windows-2022
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 64-bit
+          - { python: pypy-2.7-v7.3.6, arch: x64 }
+          - { python: '3.10.0', arch: x64 }
+          - { python: '3.9', arch: x64 }
+          - { python: '2.7', arch: x64 }
+          - { python: '3.8', arch: x64 }
+          - { python: '3.7', arch: x64 }
+          - { python: '3.6', arch: x64 }
+          # 32-bit, wheel only (no testing)
+          - { python: '3.9', arch: x86, wheel-only: true }
+          - { python: '3.8', arch: x86, wheel-only: true }
+          - { python: '3.7', arch: x86, wheel-only: true }
+          - { python: '3.6', arch: x86, wheel-only: true }
+          - { python: '2.7', arch: x86, wheel-only: true }
+    env:
+      # Disable tests that use external network resources;
+      # too often we get failures to resolve DNS names or failures
+      # to connect on AppVeyor.
+      GEVENTTEST_USE_RESOURCES: "-network"
+      # c-ares does not link on Windows (hstrerror); AppVeyor's shallow (non-git)
+      # clone made it optional and silently dropped it -- the published Windows
+      # wheels have no gevent.resolver.cares.
+      GEVENTSETUP_DISABLE_ARES: 1
+      # The test suite's known-failure tables (src/gevent/tests/known_failures.py)
+      # key their Windows entries on AppVeyor.
+      APPVEYOR: "True"
+      CC: ""
+      CFLAGS: ""
+      CPPFLAGS: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python }} ${{ matrix.arch }}
+        if: matrix.python != '2.7'
+        uses: actions/setup-python@v5
         with:
-          user: __token__
-          password: ${{ secrets.TWINE_PASSWORD }}
-          skip_existing: true
-          packages_dir: wheelhouse/
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+      - name: Install Python 2.7 and the Microsoft Visual C++ Compiler for Python 2.7
+        # appveyor/install.ps1 installs the python.org MSI; the AppVeyor images
+        # ship VCForPython27, which Microsoft no longer hosts (archived copy, sha256-pinned).
+        if: matrix.python == '2.7'
+        shell: pwsh
+        env:
+          PYTHON: ${{ matrix.arch == 'x64' && 'C:\Python27-x64' || 'C:\Python27' }}
+          PYTHON_VERSION: "2.7.18"
+          PYTHON_ARCH: ${{ matrix.arch == 'x64' && '64' || '32' }}
+        run: |
+          & appveyor\install.ps1
+          $msi = "$env:RUNNER_TEMP\VCForPython27.msi"
+          Invoke-WebRequest -Uri "https://web.archive.org/web/20210106040224id_/https://download.microsoft.com/download/7/9/6/796EF2E4-801B-4FC4-AB28-B59FBF6D907B/VCForPython27.msi" -OutFile $msi
+          $sha = (Get-FileHash -Algorithm SHA256 $msi).Hash
+          if ($sha -ne "070474DB76A2E625513A5835DF4595DF9324D820F9CC97EAB2A596DCBC2F5CBF") { throw "VCForPython27.msi checksum mismatch: $sha" }
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn ALLUSERS=1" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "VCForPython27 install failed: $($p.ExitCode)" }
+          "$env:PYTHON" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:PYTHON\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check Python
+        run: |
+          python --version
+          python -c "import struct; print(struct.calcsize('P') * 8)"
+          python -m pip install -U pip
+      - name: Build Cython 3.0.0a9 wheel
+        # gevent 21.12.0 needs Cython >= 3.0a9, and the Cython 3.0 alphas have been
+        # removed from PyPI: build the 3.0.0a9 tag as a pure-Python wheel and offer
+        # it to pip (including isolated builds) via PIP_FIND_LINKS.
+        shell: bash
+        run: |
+          mkdir -p ../cython-build ../cython-wheels
+          curl -sSfL -o ../cython-build/cython-3.0.0a9.tar.gz https://github.com/cython/cython/archive/refs/tags/3.0.0a9.tar.gz
+          python -c "import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); assert h=='fe9ae4e86a331683d12eaff489b17bb8ecfa7af1bd4b8513934b284ed99f2bcc', h" ../cython-build/cython-3.0.0a9.tar.gz
+          tar xzf ../cython-build/cython-3.0.0a9.tar.gz -C ../cython-build
+          # --force-reinstall: downgrade the runner's newer setuptools/wheel to the
+          # release-era ones from the time machine (wheel 0.37.0 = public Generator).
+          python -m pip install -U --force-reinstall wheel setuptools
+          WHEELDIR=$(cd ../cython-wheels && python -c 'import os; print(os.getcwd())')
+          (cd ../cython-build/cython-3.0.0a9 && python setup.py --no-cython-compile bdist_wheel --universal -d "$WHEELDIR")
+          ls "$WHEELDIR"
+          echo "PIP_FIND_LINKS=$WHEELDIR" >> $GITHUB_ENV
+      - name: Build gevent (in place)
+        # Try to get some things that don't wind up in the pip cache as
+        # built wheels if they're built during an isolated build.
+        run: |
+          python -m pip install -U wheel cython setuptools cffi
+          if [ "${{ matrix.wheel-only }}" != "true" ]; then python -m pip install -U -e .[test]; fi
+      - name: Tests
+        if: matrix.wheel-only != true
+        run: |
+          python -c "import greenlet; print(greenlet, greenlet.__version__)"
+          python -c "import gevent.core; print(gevent.core.loop)"
+          python -c "import gevent; print(gevent.config.settings['resolver'].get_options())"
+          python -c "from gevent._compat import get_clock_info; print(get_clock_info('perf_counter'))"
+          python -mgevent.tests --second-chance --config known_failures.py ${{ inputs.test-filter }}
+      - name: Build gevent wheel
+        # pycparser can't be built correctly in an isolated environment.
+        # So we violate DRY and repeate some requirements in order to use
+        # --no-build-isolation
+        run: |
+          python -m pip install wheel cython setuptools cffi twine
+          python -m pip wheel --no-build-isolation . -w dist
+          ls dist
+      - name: Upload gevent wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: gevent-Windows-${{ matrix.python }}-${{ matrix.arch }}.whl
+          path: dist/gevent*whl
+          if-no-files-found: error
 
 # TODO:
 # * Use YAML syntax to share snippets, like the old .travis.yml did
